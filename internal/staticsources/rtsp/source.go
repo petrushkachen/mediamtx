@@ -79,12 +79,14 @@ type parent interface {
 
 // Source is a RTSP static source.
 type Source struct {
-	DumpPackets       bool
-	ReadTimeout       conf.Duration
-	WriteTimeout      conf.Duration
-	WriteQueueSize    int
-	UDPReadBufferSize uint
-	Parent            parent
+	DumpPackets        bool
+	ReadTimeout        conf.Duration
+	WriteTimeout       conf.Duration
+	WriteQueueSize     int
+	UDPReadBufferSize  uint
+	UDPWriteBufferSize uint
+	UDPMaxPayloadSize  int
+	Parent             parent
 
 	mutex  sync.RWMutex
 	client *gortsplib.Client
@@ -178,12 +180,14 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 	}
 
 	c := &gortsplib.Client{
-		Protocol:          params.Conf.RTSPTransport.Protocol,
-		ReadTimeout:       time.Duration(s.ReadTimeout),
-		WriteTimeout:      time.Duration(s.WriteTimeout),
-		UDPReadBufferSize: int(udpReadBufferSize),
-		WriteQueueSize:    s.WriteQueueSize,
-		AnyPortEnable:     params.Conf.RTSPAnyPort,
+		Protocol:           params.Conf.RTSPTransport.Protocol,
+		ReadTimeout:        time.Duration(s.ReadTimeout),
+		WriteTimeout:       time.Duration(s.WriteTimeout),
+		UDPReadBufferSize:  int(udpReadBufferSize),
+		UDPWriteBufferSize: int(s.UDPWriteBufferSize),
+		WriteQueueSize:     s.WriteQueueSize,
+		MaxPacketSize:      s.UDPMaxPayloadSize,
+		AnyPortEnable:      params.Conf.RTSPAnyPort,
 		UDPSourcePortRange: [2]uint16{
 			uint16(params.Conf.RTSPUDPSourcePortRange[0]),
 			uint16(params.Conf.RTSPUDPSourcePortRange[1]),
@@ -423,9 +427,27 @@ func (s *Source) runInner(
 	}
 
 	if demuxer != nil {
-		demuxerErr := demuxer.Wait(ctx)
-		c.Close()
-		return demuxerErr
+		clientErr := make(chan error, 1)
+		go func() {
+			clientErr <- c.Wait()
+		}()
+
+		demuxerErr := make(chan error, 1)
+		go func() {
+			demuxerErr <- demuxer.Wait(ctx)
+		}()
+
+		select {
+		case err = <-clientErr:
+			demuxer.Close()
+			<-demuxerErr //nolint:errcheck
+			return err
+
+		case err = <-demuxerErr:
+			c.Close()
+			<-clientErr //nolint:errcheck
+			return err
+		}
 	}
 
 	return c.Wait()

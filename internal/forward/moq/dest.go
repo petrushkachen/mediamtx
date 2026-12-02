@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -21,11 +22,14 @@ import (
 
 // Dest is a MoQ forward destination.
 type Dest struct {
-	Stream          *stream.Stream
-	Dest            string
-	DestFingerprint string
-	Transport       conf.MoQTransport
-	Parent          logger.Writer
+	Stream            *stream.Stream
+	Dest              string
+	DestFingerprint   string
+	Transport         conf.MoQTransport
+	ReadTimeout       conf.Duration
+	WriteTimeout      conf.Duration
+	UDPMaxPayloadSize int
+	Parent            logger.Writer
 
 	mutex         sync.RWMutex
 	client        *protomoq.Client
@@ -79,10 +83,13 @@ func (d *Dest) Run(ctx context.Context) error {
 	}
 
 	client := &protomoq.Client{
-		URL:       u,
-		Transport: d.Transport,
-		TLSConfig: ptls.MakeConfig(d.DestFingerprint),
-		Log:       d,
+		URL:               u,
+		Transport:         d.Transport,
+		TLSConfig:         ptls.MakeConfig(d.DestFingerprint),
+		ReadTimeout:       time.Duration(d.ReadTimeout),
+		WriteTimeout:      time.Duration(d.WriteTimeout),
+		Log:               d,
+		UDPMaxPayloadSize: d.UDPMaxPayloadSize,
 	}
 	err = client.Initialize(ctx)
 	if err != nil {

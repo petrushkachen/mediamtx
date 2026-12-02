@@ -11,6 +11,8 @@ import (
 	"github.com/bluenviron/mediamtx/internal/packetdumper"
 )
 
+var _ net.PacketConn = (*packetdumper.PacketConn)(nil)
+
 func checkPcapngPresence(t *testing.T, prefix string) {
 	t.Helper()
 	matches, err := filepath.Glob(prefix + "_*.pcapng")
@@ -171,6 +173,8 @@ func TestPacketConnDelegatesAddrMethods(t *testing.T) {
 	require.NoError(t, c.SetDeadline(time.Now().Add(time.Second)))
 	require.NoError(t, c.SetReadDeadline(time.Now().Add(time.Second)))
 	require.NoError(t, c.SetWriteDeadline(time.Now().Add(time.Second)))
+	require.NoError(t, c.SetReadBuffer(10000))
+	require.NoError(t, c.SetWriteBuffer(10000))
 
 	c.Close()      //nolint:errcheck
 	server.Close() //nolint:errcheck

@@ -1,11 +1,13 @@
-package conf
+package conf_test
 
 import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,8 +15,43 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/nacl/secretbox"
 
+	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/logger"
 )
+
+func mustParseCIDR(v string) conf.IPNetwork {
+	_, ne, err := net.ParseCIDR(v)
+	if err != nil {
+		panic(err)
+	}
+	if ipv4 := ne.IP.To4(); ipv4 != nil {
+		return conf.IPNetwork{IP: ipv4, Mask: ne.Mask[len(ne.Mask)-4:]}
+	}
+	return conf.IPNetwork(*ne)
+}
+
+func defaultAuthInternalUsers() []conf.AuthInternalUser {
+	return []conf.AuthInternalUser{
+		{
+			User: "any",
+			IPs:  conf.IPNetworks{},
+			Permissions: []conf.AuthInternalUserPermission{
+				{Action: conf.AuthActionPublish},
+				{Action: conf.AuthActionRead},
+				{Action: conf.AuthActionPlayback},
+			},
+		},
+		{
+			User: "any",
+			IPs:  conf.IPNetworks{mustParseCIDR("127.0.0.1/32"), mustParseCIDR("::1/128")},
+			Permissions: []conf.AuthInternalUserPermission{
+				{Action: conf.AuthActionAPI},
+				{Action: conf.AuthActionMetrics},
+				{Action: conf.AuthActionPprof},
+			},
+		},
+	}
+}
 
 func createTempFile(t *testing.T, byts []byte) string {
 	t.Helper()
@@ -36,34 +73,34 @@ func TestConfFromFile(t *testing.T) {
 			"  cam1:\n"+
 			"    runOnDemandStartTimeout: 5s\n"))
 
-		conf, confPath, err := Load(tmpf, nil, nil)
+		cfg, confPath, err := conf.Load(tmpf, nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, tmpf, confPath)
 
-		require.Equal(t, LogLevel(logger.Debug), conf.LogLevel)
+		require.Equal(t, conf.LogLevel(logger.Debug), cfg.LogLevel)
 
-		pa, ok := conf.Paths["cam1"]
+		pa, ok := cfg.Paths["cam1"]
 		require.Equal(t, true, ok)
-		require.Equal(t, &Path{
+		require.Equal(t, &conf.Path{
 			Name:                       "cam1",
 			Source:                     "publisher",
-			SourceOnDemandStartTimeout: 10 * Duration(time.Second),
-			SourceOnDemandCloseAfter:   10 * Duration(time.Second),
+			SourceOnDemandStartTimeout: 10 * conf.Duration(time.Second),
+			SourceOnDemandCloseAfter:   10 * conf.Duration(time.Second),
 			OverridePublisher:          true,
-			Forward:                    Forward{},
-			AlwaysAvailableTracks:      []AlwaysAvailableTrack{},
+			Forward:                    conf.Forward{},
+			AlwaysAvailableTracks:      []conf.AlwaysAvailableTrack{},
 			AlwaysAvailableRecorded:    true,
 			RecordPath:                 "./recordings/%path/%Y-%m-%d_%H-%M-%S-%f_%z",
-			RecordFormat:               RecordFormatFMP4,
-			RecordPartDuration:         Duration(1 * time.Second),
+			RecordFormat:               conf.RecordFormatFMP4,
+			RecordPartDuration:         conf.Duration(1 * time.Second),
 			RecordMaxPartSize:          50 * 1024 * 1024,
 			RecordSegmentDuration:      3600000000000,
 			RecordDeleteAfter:          86400000000000,
 			RTSPUDPSourcePortRange:     []uint{32768, 60999},
-			MoQTransport:               MoQTransportQUIC,
-			WHEPSTUNGatherTimeout:      5 * Duration(time.Second),
-			WHEPHandshakeTimeout:       10 * Duration(time.Second),
-			WHEPTrackGatherTimeout:     2 * Duration(time.Second),
+			MoQTransport:               conf.MoQTransportQUIC,
+			WHEPSTUNGatherTimeout:      5 * conf.Duration(time.Second),
+			WHEPHandshakeTimeout:       10 * conf.Duration(time.Second),
+			WHEPTrackGatherTimeout:     2 * conf.Duration(time.Second),
 			RPICameraWidth:             1920,
 			RPICameraHeight:            1080,
 			RPICameraContrast:          1,
@@ -85,22 +122,22 @@ func TestConfFromFile(t *testing.T) {
 			RPICameraH264Profile:       "auto",
 			RPICameraH264Level:         "4.1",
 			RPICameraMJPEGQuality:      60,
-			RunOnDemandStartTimeout:    5 * Duration(time.Second),
-			RunOnDemandCloseAfter:      10 * Duration(time.Second),
+			RunOnDemandStartTimeout:    5 * conf.Duration(time.Second),
+			RunOnDemandCloseAfter:      10 * conf.Duration(time.Second),
 		}, pa)
 	})
 
 	t.Run("empty file", func(t *testing.T) {
 		tmpf := createTempFile(t, []byte(``))
 
-		_, _, err := Load(tmpf, nil, nil)
+		_, _, err := conf.Load(tmpf, nil, nil)
 		require.NoError(t, err)
 	})
 
 	t.Run("paths key without entries", func(t *testing.T) {
 		tmpf := createTempFile(t, []byte(`paths:`))
 
-		_, _, err := Load(tmpf, nil, nil)
+		_, _, err := conf.Load(tmpf, nil, nil)
 		require.NoError(t, err)
 	})
 
@@ -109,7 +146,7 @@ func TestConfFromFile(t *testing.T) {
 			"paths:\n"+
 				"  mypath:\n"))
 
-		_, _, err := Load(tmpf, nil, nil)
+		_, _, err := conf.Load(tmpf, nil, nil)
 		require.NoError(t, err)
 	})
 
@@ -122,8 +159,8 @@ func TestConfFromFile(t *testing.T) {
 			source: "rtmp://$G1:$G2/live?token=$G3",
 		},
 		{
-			name:   "https with placeholders",
-			source: "https://$G1/$G2/index.m3u8",
+			name:   "hlss with placeholders",
+			source: "hlss://$G1/$G2/index.m3u8",
 		},
 		{
 			name:   "srt with placeholders",
@@ -179,14 +216,87 @@ func TestConfFromFile(t *testing.T) {
 		},
 	} {
 		t.Run(ca.name, func(t *testing.T) {
-			conf := "paths:\n" +
+			cfg := "paths:\n" +
 				"  test:\n" +
 				"    rtpSDP: abc\n" +
 				"    source: " + ca.source + "\n"
 
-			tmpf := createTempFile(t, []byte(conf))
-			_, _, err := Load(tmpf, nil, nil)
+			tmpf := createTempFile(t, []byte(cfg))
+			_, _, err := conf.Load(tmpf, nil, nil)
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestAdminAllowOriginsDeprecation(t *testing.T) {
+	for _, name := range []string{"apiAllowOrigins", "metricsAllowOrigins", "pprofAllowOrigins"} {
+		t.Run(name, func(t *testing.T) {
+			envKey := "MTX_" + strings.ToUpper(name)
+			for _, prefix := range []string{"RTSP_", "MTX_"} {
+				for _, key := range []string{name, strings.TrimSuffix(name, "s")} {
+					envName := prefix + strings.ToUpper(key)
+					t.Setenv(envName, "")
+					require.NoError(t, os.Unsetenv(envName))
+				}
+			}
+
+			for _, ca := range []struct {
+				name    string
+				value   string
+				fromEnv bool
+				warn    bool
+			}{
+				{name: "unset"},
+				{name: "empty", value: "[]"},
+				{name: "empty-env", value: "[]", fromEnv: true},
+				{name: "non-empty", value: `["https://example.com"]`, warn: true},
+			} {
+				t.Run(ca.name, func(t *testing.T) {
+					var config string
+					if ca.fromEnv {
+						t.Setenv(envKey, "")
+					} else if ca.value != "" {
+						config = name + ": " + ca.value + "\n"
+					}
+
+					l := &warningRecorder{}
+					cfg, _, err := conf.Load(createTempFile(t, []byte(config)), nil, l)
+					require.NoError(t, err)
+
+					if ca.warn {
+						require.Len(t, l.messages, 1)
+						require.Contains(t, l.messages[0], "parameter '"+name+"' is deprecated")
+					} else {
+						require.Empty(t, l.messages)
+					}
+
+					snapshot, err := json.Marshal(cfg.Global())
+					require.NoError(t, err)
+					if ca.value == "" {
+						require.NotContains(t, string(snapshot), `"`+name+`":`)
+					} else {
+						require.Contains(t, string(snapshot), `"`+name+`":`+ca.value)
+					}
+
+					const changed = `["https://changed.example.com"]`
+					var patch conf.OptionalGlobal
+					err = json.Unmarshal([]byte(`{"`+name+`":`+changed+`}`), &patch)
+					require.NoError(t, err)
+					require.NoError(t, cfg.PatchGlobal(&patch))
+
+					err = json.Unmarshal(snapshot, &patch)
+					require.NoError(t, err)
+					require.NoError(t, cfg.PatchGlobal(&patch))
+
+					expected := ca.value
+					if expected == "" {
+						expected = changed
+					}
+					serialized, err := json.Marshal(cfg.Global())
+					require.NoError(t, err)
+					require.Contains(t, string(serialized), `"`+name+`":`+expected)
+				})
+			}
 		})
 	}
 }
@@ -206,18 +316,18 @@ func TestConfFromFileAndEnv(t *testing.T) {
 
 	tmpf := createTempFile(t, []byte("{}"))
 
-	conf, confPath, err := Load(tmpf, nil, nil)
+	cfg, confPath, err := conf.Load(tmpf, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, tmpf, confPath)
 
-	require.Equal(t, RTSPTransports{gortsplib.ProtocolTCP: {}}, conf.RTSPTransports)
-	require.Equal(t, false, conf.RTMP)
+	require.Equal(t, conf.RTSPTransports{gortsplib.ProtocolTCP: {}}, cfg.RTSPTransports)
+	require.Equal(t, false, cfg.RTMP)
 
-	pa, ok := conf.Paths["cam1"]
+	pa, ok := cfg.Paths["cam1"]
 	require.Equal(t, true, ok)
 	require.Equal(t, "rtsp://testing", pa.Source)
 
-	pa, ok = conf.Paths["cam2"]
+	pa, ok = cfg.Paths["cam2"]
 	require.Equal(t, true, ok)
 	require.Equal(t, false, pa.OverridePublisher)
 }
@@ -226,11 +336,11 @@ func TestConfFromEnv(t *testing.T) {
 	t.Run("path source", func(t *testing.T) {
 		t.Setenv("MTX_PATHS_CAM1_SOURCE", "rtsp://testing")
 
-		conf, confPath, err := Load("", nil, nil)
+		cfg, confPath, err := conf.Load("", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, "", confPath)
 
-		pa, ok := conf.Paths["cam1"]
+		pa, ok := cfg.Paths["cam1"]
 		require.Equal(t, true, ok)
 		require.Equal(t, "rtsp://testing", pa.Source)
 	})
@@ -238,46 +348,74 @@ func TestConfFromEnv(t *testing.T) {
 	t.Run("empty auth internal user ips", func(t *testing.T) {
 		t.Setenv("MTX_AUTHINTERNALUSERS_0_IPS", "")
 
-		conf, confPath, err := Load("", nil, nil)
+		cfg, confPath, err := conf.Load("", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, "", confPath)
 
-		require.Len(t, conf.AuthInternalUsers, len(defaultAuthInternalUsers))
-		require.Empty(t, conf.AuthInternalUsers[0].IPs)
-		require.Equal(t, defaultAuthInternalUsers[0].Permissions, conf.AuthInternalUsers[0].Permissions)
+		require.Len(t, cfg.AuthInternalUsers, len(defaultAuthInternalUsers()))
+		require.Empty(t, cfg.AuthInternalUsers[0].IPs)
+		require.Equal(t, defaultAuthInternalUsers()[0].Permissions, cfg.AuthInternalUsers[0].Permissions)
 	})
 
 	t.Run("empty log destinations", func(t *testing.T) {
 		t.Setenv("MTX_LOGDESTINATIONS", "")
 
-		conf, confPath, err := Load("", nil, nil)
+		cfg, confPath, err := conf.Load("", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, "", confPath)
 
-		require.Empty(t, conf.LogDestinations)
+		require.Empty(t, cfg.LogDestinations)
 	})
 
 	t.Run("empty rtsp transports", func(t *testing.T) {
 		t.Setenv("MTX_RTSPTRANSPORTS", "")
 
-		conf, confPath, err := Load("", nil, nil)
+		cfg, confPath, err := conf.Load("", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, "", confPath)
 
-		require.Empty(t, conf.RTSPTransports)
+		require.Empty(t, cfg.RTSPTransports)
 	})
 
 	t.Run("empty rtsp auth methods", func(t *testing.T) {
 		t.Setenv("MTX_RTSP", "no")
 		t.Setenv("MTX_RTSPAUTHMETHODS", "")
 
-		conf, confPath, err := Load("", nil, nil)
+		cfg, confPath, err := conf.Load("", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, "", confPath)
 
-		require.False(t, conf.RTSP)
-		require.Empty(t, conf.RTSPAuthMethods)
+		require.False(t, cfg.RTSP)
+		require.Empty(t, cfg.RTSPAuthMethods)
 	})
+}
+
+func TestConfAlwaysAvailableTracksFromEnv(t *testing.T) {
+	for _, codec := range []string{"MPEG4Audio", "G711", "LPCM"} {
+		t.Run(codec, func(t *testing.T) {
+			t.Setenv("MTX_PATHS_MYPATH_ALWAYSAVAILABLE", "yes")
+			t.Setenv("MTX_PATHS_MYPATH_ALWAYSAVAILABLETRACKS_0_CODEC", codec)
+			t.Setenv("MTX_PATHS_MYPATH_ALWAYSAVAILABLETRACKS_0_CHANNELCOUNT", "2")
+
+			_, _, err := conf.Load("", nil, nil)
+			require.EqualError(t, err, "sampleRate is mandatory for codec '"+codec+"'")
+		})
+	}
+}
+
+func TestConfAlwaysAvailableTracksFromFileAndEnv(t *testing.T) {
+	t.Setenv("MTX_PATHS_MYPATH_ALWAYSAVAILABLETRACKS_0_SAMPLERATE", "8000")
+
+	tmpf := createTempFile(t, []byte("paths:\n"+
+		"  mypath:\n"+
+		"    alwaysAvailable: yes\n"+
+		"    alwaysAvailableTracks:\n"+
+		"    - codec: LPCM\n"+
+		"      channelCount: 2\n"))
+
+	cfg, _, err := conf.Load(tmpf, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, 8000, cfg.Paths["mypath"].AlwaysAvailableTracks[0].SampleRate)
 }
 
 func TestConfEncryption(t *testing.T) {
@@ -302,70 +440,35 @@ func TestConfEncryption(t *testing.T) {
 
 	tmpf := createTempFile(t, []byte(encryptedConf))
 
-	conf, confPath, err := Load(tmpf, nil, nil)
+	cfg, confPath, err := conf.Load(tmpf, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, tmpf, confPath)
 
-	_, ok := conf.Paths["path1"]
+	_, ok := cfg.Paths["path1"]
 	require.Equal(t, true, ok)
 
-	_, ok = conf.Paths["path2"]
+	_, ok = cfg.Paths["path2"]
 	require.Equal(t, true, ok)
 }
 
 func TestConfDeprecatedAuth(t *testing.T) {
 	tmpf := createTempFile(t, []byte(
-		"paths:\n"+
+		"pathDefaults:\n"+
+			"  readPass: mypass\n"+
+			"paths:\n"+
 			"  cam:\n"+
-			"    readUser: myuser\n"+
-			"    readPass: mypass\n"))
+			"    readUser: myuser\n"))
 
-	conf, _, err := Load(tmpf, nil, nil)
+	cfg, _, err := conf.Load(tmpf, nil, nil)
 	require.NoError(t, err)
 
-	require.Equal(t, []AuthInternalUser{
-		{
-			User: "any",
-			IPs:  IPNetworks{mustParseCIDR("127.0.0.1/32"), mustParseCIDR("::1/128")},
-			Permissions: []AuthInternalUserPermission{
-				{
-					Action: AuthActionAPI,
-				},
-				{
-					Action: AuthActionMetrics,
-				},
-				{
-					Action: AuthActionPprof,
-				},
-			},
-		},
-		{
-			User: "any",
-			IPs:  IPNetworks{mustParseCIDR("0.0.0.0/0")},
-			Permissions: []AuthInternalUserPermission{
-				{
-					Action: AuthActionPublish,
-					Path:   "cam",
-				},
-			},
-		},
-		{
-			User: "myuser",
-			Pass: "mypass",
-			IPs:  IPNetworks{mustParseCIDR("0.0.0.0/0")},
-			Permissions: []AuthInternalUserPermission{
-				{
-					Action: AuthActionRead,
-					Path:   "cam",
-				},
-				{
-					Action: AuthActionPlayback,
-					Path:   "cam",
-				},
-			},
-		},
-	}, conf.AuthInternalUsersComputed)
-	require.Equal(t, defaultAuthInternalUsers, conf.AuthInternalUsers)
+	require.Equal(t, conf.AuthMethodInternal, cfg.AuthMethod)
+	require.True(t, cfg.HasDeprecatedCredentials)
+	require.Equal(t, defaultAuthInternalUsers(), cfg.AuthInternalUsers)
+
+	require.Equal(t, new(conf.HashableCredential("myuser")), cfg.Paths["cam"].ReadUser)
+	require.Equal(t, new(conf.HashableCredential("mypass")), cfg.Paths["cam"].ReadPass)
+	require.Nil(t, cfg.Paths["cam"].ReadIPs)
 }
 
 func TestConfDeprecatedAuthWithEnvUser(t *testing.T) {
@@ -377,7 +480,7 @@ func TestConfDeprecatedAuthWithEnvUser(t *testing.T) {
 			"    readUser: myuser\n"+
 			"    readPass: mypass\n"))
 
-	_, _, err := Load(tmpf, nil, nil)
+	_, _, err := conf.Load(tmpf, nil, nil)
 	require.EqualError(t, err, "authInternalUsers and legacy credentials "+
 		"(publishUser, publishPass, publishIPs, readUser, readPass, readIPs) cannot be used together")
 }
@@ -388,10 +491,7 @@ func TestConfDeprecatedAuthWithExplicitDefaults(t *testing.T) {
 		"    readUser: myuser\n" +
 		"    readPass: mypass\n"
 
-	ref, _, err := Load(createTempFile(t, []byte(legacy)), nil, nil)
-	require.NoError(t, err)
-
-	conf, _, err := Load(createTempFile(t, []byte(
+	cfg, _, err := conf.Load(createTempFile(t, []byte(
 		"authInternalUsers:\n"+
 			"  - user: any\n"+
 			"    ips: []\n"+
@@ -408,7 +508,78 @@ func TestConfDeprecatedAuthWithExplicitDefaults(t *testing.T) {
 			legacy)), nil, nil)
 	require.NoError(t, err)
 
-	require.Equal(t, ref.AuthInternalUsersComputed, conf.AuthInternalUsersComputed)
+	require.True(t, cfg.HasDeprecatedCredentials)
+	require.Equal(t, defaultAuthInternalUsers(), cfg.AuthInternalUsers)
+}
+
+func TestConfDeprecatedAuthWithExternalMethod(t *testing.T) {
+	for _, ca := range []struct {
+		name   string
+		config string
+		method conf.AuthMethod
+	}{
+		{
+			"http",
+			"authMethod: http\n" +
+				"authHTTPAddress: http://localhost:9000\n" +
+				"paths:\n  cam:\n    readUser: any\n    readPass: mypass\n",
+			conf.AuthMethodHTTP,
+		},
+		{
+			"jwt",
+			"authMethod: jwt\n" +
+				"authJWTJWKS: http://localhost:9000\n" +
+				"pathDefaults:\n  readIPs: [127.0.0.1]\n  publishIPs: []\n",
+			conf.AuthMethodJWT,
+		},
+		{
+			"externalAuthenticationURL",
+			"authMethod: internal\n" +
+				"externalAuthenticationURL: http://localhost:9000\n" +
+				"paths:\n  cam:\n    readUser: myuser\n    readPass: mypass\n",
+			conf.AuthMethodHTTP,
+		},
+	} {
+		t.Run(ca.name, func(t *testing.T) {
+			tmpf := createTempFile(t, []byte(ca.config))
+			cfg, _, err := conf.Load(tmpf, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, ca.method, cfg.AuthMethod)
+			require.True(t, cfg.HasDeprecatedCredentials)
+		})
+	}
+}
+
+func TestConfSwitchToExternalAuthWithDeprecatedCredentials(t *testing.T) {
+	cfg, _, err := conf.Load(createTempFile(t, []byte("pathDefaults:\n  readIPs: [127.0.0.1]\n")), nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, conf.AuthMethodInternal, cfg.AuthMethod)
+	readIPs := cfg.PathDefaults.ReadIPs
+	require.NotNil(t, readIPs)
+
+	var patch conf.OptionalGlobal
+	require.NoError(t, json.Unmarshal([]byte(`{"authMethod":"http","authHTTPAddress":"http://localhost:9000"}`), &patch))
+	require.NoError(t, cfg.PatchGlobal(&patch))
+	require.Equal(t, conf.AuthMethodHTTP, cfg.AuthMethod)
+	require.Equal(t, readIPs, cfg.PathDefaults.ReadIPs)
+}
+
+func TestConfRedactedInternalPassword(t *testing.T) {
+	for _, ca := range []struct {
+		method conf.AuthMethod
+		config string
+	}{
+		{conf.AuthMethodInternal, ""},
+		{conf.AuthMethodHTTP, "authHTTPAddress: http://localhost:9000\n"},
+		{conf.AuthMethodJWT, "authJWTJWKS: http://localhost:9000\n"},
+	} {
+		t.Run(string(ca.method), func(t *testing.T) {
+			tmpf := createTempFile(t, []byte("authMethod: "+string(ca.method)+"\n"+ca.config+
+				"authInternalUsers:\n  - user: test\n    pass: <redacted>\n"))
+			_, _, err := conf.Load(tmpf, nil, nil)
+			require.ErrorContains(t, err, `'pass' cannot be "<redacted>"`)
+		})
+	}
 }
 
 func TestConfDeprecatedWebRTCICEServersIPv6(t *testing.T) {
@@ -416,21 +587,21 @@ func TestConfDeprecatedWebRTCICEServersIPv6(t *testing.T) {
 		"webrtcICEServers:\n"+
 			"- \"turn:myuser:mypass:[2001:db8::1]:3478?transport=tcp\"\n"))
 
-	conf, _, err := Load(tmpf, nil, nil)
+	cfg, _, err := conf.Load(tmpf, nil, nil)
 	require.NoError(t, err)
 
-	require.Equal(t, []WebRTCICEServer{{
+	require.Equal(t, []conf.WebRTCICEServer{{
 		URL:      "turn:[2001:db8::1]:3478?transport=tcp",
 		Username: "myuser",
 		Password: "mypass",
-	}}, conf.WebRTCICEServers2Computed)
-	require.Empty(t, conf.WebRTCICEServers2)
+	}}, cfg.WebRTCICEServers2Computed)
+	require.Empty(t, cfg.WebRTCICEServers2)
 }
 
 func TestConfErrors(t *testing.T) {
 	for _, ca := range []struct {
 		name string
-		conf string
+		cfg  string
 		err  string
 	}{
 		{
@@ -470,6 +641,11 @@ func TestConfErrors(t *testing.T) {
 			"'udpMaxPayloadSize' must be less than 1472",
 		},
 		{
+			"invalid srtMinLatency",
+			"srtMinLatency: 70s\n",
+			"'srtMinLatency' must be between 0 and 65535ms",
+		},
+		{
 			"invalid ICE server",
 			"webrtcICEServers: [testing]\n",
 			"invalid ICE server: 'testing'",
@@ -501,6 +677,57 @@ func TestConfErrors(t *testing.T) {
 				"  '':\n" +
 				"    source: publisher\n",
 			"invalid path name '': cannot be empty",
+		},
+		{
+			"RTSP source inherits a one-port range",
+			"pathDefaults:\n  rtspUDPSourcePortRange: [32768]\n" +
+				"paths:\n  cam:\n    source: rtsp://localhost/stream\n",
+			"pathDefaults: 'rtspUDPSourcePortRange' must contain exactly two ports",
+		},
+		{
+			"publisher with a three-port RTSP range",
+			"paths:\n  cam:\n    source: publisher\n    rtspUDPSourcePortRange: [32768, 32769, 32770]\n",
+			"'rtspUDPSourcePortRange' must contain exactly two ports",
+		},
+		{
+			"RTSP source with an empty port range",
+			"paths:\n  cam:\n    source: rtsp://localhost/stream\n    rtspUDPSourcePortRange: []\n",
+			"'rtspUDPSourcePortRange' must contain exactly two ports",
+		},
+		{
+			"RTSP source with a three-port range",
+			"paths:\n  cam:\n    source: rtsp://localhost/stream\n    rtspUDPSourcePortRange: [32768, 32769, 32770]\n",
+			"'rtspUDPSourcePortRange' must contain exactly two ports",
+		},
+		{
+			"RTSP source with port zero",
+			"paths:\n  cam:\n    source: rtsp://localhost/stream\n    rtspUDPSourcePortRange: [0, 32768]\n",
+			"'rtspUDPSourcePortRange' ports must be between 1 and 65535",
+		},
+		{
+			"RTSP source with a port above 65535",
+			"paths:\n  cam:\n    source: rtsp://localhost/stream\n    rtspUDPSourcePortRange: [32768, 65536]\n",
+			"'rtspUDPSourcePortRange' ports must be between 1 and 65535",
+		},
+		{
+			"RTSP source with a reversed port range",
+			"paths:\n  cam:\n    source: rtsp://localhost/stream\n    rtspUDPSourcePortRange: [60999, 32768]\n",
+			"'rtspUDPSourcePortRange' start port must be less than end port",
+		},
+		{
+			"RTSP source with equal port range endpoints",
+			"paths:\n  cam:\n    source: rtsp://localhost/stream\n    rtspUDPSourcePortRange: [32768, 32768]\n",
+			"'rtspUDPSourcePortRange' start port must be less than end port",
+		},
+		{
+			"RTSP source with a valid port range",
+			"paths:\n  cam:\n    source: rtsp://localhost/stream\n    rtspUDPSourcePortRange: [65534, 65535]\n",
+			"",
+		},
+		{
+			"publisher with invalid Raspberry Pi camera width",
+			"paths:\n  cam:\n    source: publisher\n    rpiCameraWidth: 0\n",
+			"invalid 'rpiCameraWidth' value",
 		},
 		{
 			"double raspberry pi camera",
@@ -541,7 +768,12 @@ func TestConfErrors(t *testing.T) {
 			"paths:\n" +
 				"  mypath:\n" +
 				"    srtReadPassphrase: a\n",
-			`invalid 'readRTPassphrase': must be between 10 and 79 characters`,
+			`invalid 'srtReadPassphrase': must be between 10 and 79 characters`,
+		},
+		{
+			"srt publish passphrase with non-publisher source",
+			"paths:\n  mypath:\n    source: rtsp://localhost/stream\n    srtPublishPassphrase: longenough\n",
+			"'srtPublishPassphrase' can only be used when source is 'publisher'",
 		},
 		{
 			"all_others aliases",
@@ -613,11 +845,46 @@ func TestConfErrors(t *testing.T) {
 			"when RTSP digest is enabled, hashed credentials cannot be used",
 		},
 		{
+			"deprecated rtsp digest with hashed credentials",
+			"rtspAuthMethods: [basic]\n" +
+				"authMethods: [digest]\n" +
+				"authInternalUsers:\n" +
+				"- user: sha256:test\n" +
+				"  pass: test\n" +
+				"  permissions:\n" +
+				"  - action: publish\n",
+			"when RTSP digest is enabled, hashed credentials cannot be used",
+		},
+		{
+			"rtsp digest with hashed legacy credentials",
+			"rtspAuthMethods: [digest]\n" +
+				"pathDefaults:\n" +
+				"  publishUser: publisher\n" +
+				"  publishPass: sha256:test\n" +
+				"paths:\n" +
+				"  camera:\n",
+			"when RTSP digest is enabled, hashed credentials cannot be used",
+		},
+		{
 			"invalid fallback",
 			"paths:\n" +
 				"  my_path:\n" +
 				"    fallback: invalid://invalid",
-			`'invalid://invalid' is not a valid RTSP URL`,
+			`'fallback': not a valid RTSP URL`,
+		},
+		{
+			"malformed fallback with userinfo",
+			"paths:\n" +
+				"  my_path:\n" +
+				"    fallback: rtsp://user:pass%ZZ@localhost/other",
+			`'fallback': not a valid RTSP URL`,
+		},
+		{
+			"fallback with username",
+			"paths:\n" +
+				"  my_path:\n" +
+				"    fallback: rtsp://user@localhost/other",
+			`'fallback': RTSP redirect URLs must not contain a username or password`,
 		},
 		{
 			"invalid source redirect",
@@ -625,13 +892,36 @@ func TestConfErrors(t *testing.T) {
 				"  my_path:\n" +
 				"    source: redirect\n" +
 				"    sourceRedirect: invalid://invalid",
-			`'invalid://invalid' is not a valid RTSP URL`,
+			`'sourceRedirect': not a valid RTSP URL`,
+		},
+		{
+			"source redirect with mixed-case scheme",
+			"paths:\n" +
+				"  my_path:\n" +
+				"    source: redirect\n" +
+				"    sourceRedirect: RtSpS://localhost/other",
+			`'sourceRedirect': RTSP redirect URLs must have a lowercase scheme`,
+		},
+		{
+			"invalid source redirect takes precedence over wrong source type",
+			"paths:\n" +
+				"  my_path:\n" +
+				"    sourceRedirect: invalid://invalid",
+			`'sourceRedirect': not a valid RTSP URL`,
+		},
+		{
+			"source redirect with credentials",
+			"paths:\n" +
+				"  my_path:\n" +
+				"    source: redirect\n" +
+				"    sourceRedirect: rtsps://user:pass@localhost/other",
+			`'sourceRedirect': RTSP redirect URLs must not contain a username or password`,
 		},
 		{
 			"useless source redirect",
 			"paths:\n" +
 				"  my_path:\n" +
-				"    sourceRedirect: invalid://invalid",
+				"    sourceRedirect: /other",
 			`'sourceRedirect' is useless when source is not 'redirect'`,
 		},
 		{
@@ -1007,21 +1297,21 @@ func TestConfErrors(t *testing.T) {
 			"paths:\n" +
 				"  mypath:\n" +
 				"    source: udp://$G1\n",
-			"'udp://$G1' is missing the port",
+			"'source': missing port",
 		},
 		{
 			"missing rtmp authority",
 			"paths:\n" +
 				"  mypath:\n" +
 				"    source: rtmp://$G1:$G2@\n",
-			"'rtmp://$G1:$G2@' is not a valid URL",
+			"'source': not a valid URL",
 		},
 		{
 			"rtsp source username without password",
 			"paths:\n" +
 				"  mypath:\n" +
 				"    source: rtsp://user@localhost/stream\n",
-			"username was provided but password is missing; " +
+			"'source': username was provided but password is missing; " +
 				"if the password is intentionally empty, use 'user:@host'",
 		},
 		{
@@ -1029,14 +1319,14 @@ func TestConfErrors(t *testing.T) {
 			"paths:\n" +
 				"  mypath:\n" +
 				"    source: rtsp://:pass@localhost/stream\n",
-			"password was provided but username is missing",
+			"'source': password was provided but username is missing",
 		},
 		{
 			"rtmp source username without password",
 			"paths:\n" +
 				"  mypath:\n" +
 				"    source: rtmp://user@localhost/stream\n",
-			"username was provided but password is missing; " +
+			"'source': username was provided but password is missing; " +
 				"if the password is intentionally empty, use 'user:@host'",
 		},
 		{
@@ -1045,7 +1335,7 @@ func TestConfErrors(t *testing.T) {
 				"  mypath:\n" +
 				"    forward:\n" +
 				"    - dest: rtsp://user@localhost/stream\n",
-			"invalid 'forward': entry 0: username was provided but password is missing; " +
+			"invalid 'forward': entry 0: 'dest': username was provided but password is missing; " +
 				"if the password is intentionally empty, use 'user:@host'",
 		},
 		{
@@ -1077,6 +1367,23 @@ func TestConfErrors(t *testing.T) {
 			"",
 		},
 		{
+			"valid rtmp forward destination with path placeholder",
+			"paths:\n" +
+				"  mypath:\n" +
+				"    forward:\n" +
+				"    - dest: rtmp://localhost/live/$MTX_PATH\n",
+			"",
+		},
+		{
+			"forward destination with uppercase scheme",
+			"paths:\n" +
+				"  mypath:\n" +
+				"    forward:\n" +
+				"    - dest: RTMP://localhost/live\n",
+			"invalid 'forward': entry 0: unsupported scheme 'rtmp', supported ones are " +
+				"rtmp, rtmps, rtsp, rtsps, srt, moqt, whip and whips",
+		},
+		{
 			"invalid forward destination",
 			"paths:\n" +
 				"  mypath:\n" +
@@ -1087,9 +1394,9 @@ func TestConfErrors(t *testing.T) {
 		},
 	} {
 		t.Run(ca.name, func(t *testing.T) {
-			tmpf := createTempFile(t, []byte(ca.conf))
+			tmpf := createTempFile(t, []byte(ca.cfg))
 
-			_, _, err := Load(tmpf, nil, nil)
+			_, _, err := conf.Load(tmpf, nil, nil)
 			if ca.err == "" {
 				require.NoError(t, err)
 			} else {
@@ -1099,6 +1406,222 @@ func TestConfErrors(t *testing.T) {
 	}
 }
 
+func TestPathDefaultsValidation(t *testing.T) {
+	for _, ca := range []struct {
+		name string
+		cfg  string
+		err  string
+	}{
+		{
+			"invalid record path without paths",
+			"pathDefaults:\n  recordPath: invalid\n",
+			"pathDefaults: 'recordPath' must contain %path",
+		},
+		{
+			"invalid record path overridden by every path",
+			"pathDefaults:\n  recordPath: invalid\npaths:\n  cam:\n    recordPath: './%path/%s'\n",
+			"pathDefaults: 'recordPath' must contain %path",
+		},
+		{
+			"playback requires fractional seconds in the default record path",
+			"playback: true\npathDefaults:\n  recordPath: './%path/%s'\n",
+			"pathDefaults: 'recordPath' must contain %f",
+		},
+		{
+			"playback requires fractional seconds even when every path overrides the default",
+			"playback: true\npathDefaults:\n  recordPath: './%path/%s'\n" +
+				"paths:\n  cam:\n    recordPath: './%path/%s-%f'\n",
+			"pathDefaults: 'recordPath' must contain %f",
+		},
+		{
+			"invalid deprecated record path takes precedence",
+			"recordPath: invalid\npathDefaults:\n  recordPath: './%path/%s'\n",
+			"pathDefaults: 'recordPath' must contain %path",
+		},
+		{
+			"valid deprecated record path takes precedence",
+			"recordPath: './%path/%s'\npathDefaults:\n  recordPath: invalid\n",
+			"",
+		},
+		{
+			"invalid source type",
+			"pathDefaults:\n  source: unsupported://host\n",
+			"pathDefaults: 'source': unsupported source type",
+		},
+		{
+			"publisher is not a URL scheme",
+			"pathDefaults:\n  source: publisher://host\n",
+			"pathDefaults: 'source': unsupported source type",
+		},
+		{
+			"Unix source requires scheme delimiter",
+			"pathDefaults:\n  source: unix+mpegts\n",
+			"pathDefaults: 'source': unsupported source type",
+		},
+		{
+			"Unix source does not require a host",
+			"pathDefaults:\n  source: unix+mpegts:///tmp/stream.sock\n",
+			"",
+		},
+		{
+			"invalid default RTSP UDP source port range without paths",
+			"pathDefaults:\n  source: rtsp://localhost/stream\n  rtspUDPSourcePortRange: [32768]\n",
+			"pathDefaults: 'rtspUDPSourcePortRange' must contain exactly two ports",
+		},
+		{
+			"invalid default RTSP UDP source port range with publisher source",
+			"pathDefaults:\n  rtspUDPSourcePortRange: [32768]\n",
+			"pathDefaults: 'rtspUDPSourcePortRange' must contain exactly two ports",
+		},
+		{
+			"missing UDP source port",
+			"pathDefaults:\n  source: udp+rtp://localhost\n",
+			"pathDefaults: 'source': missing port",
+		},
+		{
+			"invalid default Raspberry Pi camera exposure",
+			"pathDefaults:\n  source: rpiCamera\n  rpiCameraExposure: unsupported\n",
+			"pathDefaults: invalid 'rpiCameraExposure' value",
+		},
+		{
+			"invalid default Raspberry Pi camera exposure with publisher source",
+			"pathDefaults:\n  rpiCameraExposure: unsupported\n",
+			"pathDefaults: invalid 'rpiCameraExposure' value",
+		},
+		{
+			"invalid default Raspberry Pi camera exposure overridden by every path",
+			"pathDefaults:\n  rpiCameraExposure: unsupported\n" +
+				"paths:\n  cam:\n    source: rpiCamera\n    rpiCameraExposure: normal\n",
+			"pathDefaults: invalid 'rpiCameraExposure' value",
+		},
+		{
+			"invalid default Raspberry Pi camera hardware H264 profile",
+			"pathDefaults:\n  rpiCameraHardwareH264Profile: auto\n",
+			"pathDefaults: invalid 'rpiCameraHardwareH264Profile' value",
+		},
+		{
+			"invalid default Raspberry Pi camera hardware H264 level",
+			"pathDefaults:\n  rpiCameraHardwareH264Level: '5.0'\n",
+			"pathDefaults: invalid 'rpiCameraHardwareH264Level' value",
+		},
+		{
+			"invalid default Raspberry Pi camera software H264 profile",
+			"pathDefaults:\n  rpiCameraSoftwareH264Profile: auto\n",
+			"pathDefaults: invalid 'rpiCameraSoftwareH264Profile' value",
+		},
+		{
+			"invalid default Raspberry Pi camera software H264 level",
+			"pathDefaults:\n  rpiCameraSoftwareH264Level: '5.0'\n",
+			"pathDefaults: invalid 'rpiCameraSoftwareH264Level' value",
+		},
+		{
+			"invalid default Raspberry Pi camera profile alias takes precedence",
+			"pathDefaults:\n  rpiCameraProfile: auto\n  rpiCameraHardwareH264Profile: high\n",
+			"pathDefaults: invalid 'rpiCameraHardwareH264Profile' value",
+		},
+		{
+			"invalid default Raspberry Pi camera level alias takes precedence",
+			"pathDefaults:\n  rpiCameraLevel: '5.0'\n  rpiCameraHardwareH264Level: '4.1'\n",
+			"pathDefaults: invalid 'rpiCameraHardwareH264Level' value",
+		},
+		{
+			"default Raspberry Pi camera secondary does not need a primary path yet",
+			"pathDefaults:\n  source: rpiCamera\n  rpiCameraSecondary: true\n",
+			"",
+		},
+		{
+			"invalid forwarding destination",
+			"pathDefaults:\n  forward:\n  - dest: rtmp://\n",
+			"pathDefaults: invalid 'forward': entry 0: 'dest': not a valid URL",
+		},
+		{
+			"forward destination with mixed-case scheme",
+			"pathDefaults:\n  forward:\n  - dest: SrT://localhost:9000\n",
+			"pathDefaults: invalid 'forward': entry 0: unsupported scheme 'srt', supported ones are " +
+				"rtmp, rtmps, rtsp, rtsps, srt, moqt, whip and whips",
+		},
+		{
+			"invalid always-available track",
+			"pathDefaults:\n  alwaysAvailableTracks:\n  - codec: H264\n    sampleRate: 8000\n",
+			"pathDefaults: sampleRate must not be specified for codec 'H264'",
+		},
+		{
+			"segment too long",
+			"pathDefaults:\n  recordSegmentDuration: 25h\n",
+			"pathDefaults: maximum segment duration is 1 day",
+		},
+		{
+			"malformed redirect",
+			"pathDefaults:\n  sourceRedirect: 'rtsp://user:secret@host:badport'\n",
+			"pathDefaults: 'sourceRedirect': not a valid RTSP URL",
+		},
+		{
+			"fallback with credentials",
+			"pathDefaults:\n  fallback: rtsp://user:pass@localhost/other\n",
+			"pathDefaults: 'fallback': RTSP redirect URLs must not contain a username or password",
+		},
+		{
+			"source redirect with credentials",
+			"pathDefaults:\n  sourceRedirect: rtsp://user:pass@localhost/other\n",
+			"pathDefaults: 'sourceRedirect': RTSP redirect URLs must not contain a username or password",
+		},
+		{
+			"credential-free fallback and redirect",
+			"pathDefaults:\n  fallback: rtsps://host/stream\n  sourceRedirect: /local\n" +
+				"paths:\n  cam:\n    source: redirect\n",
+			"",
+		},
+		{
+			"path supplies redirect target",
+			"pathDefaults:\n  source: redirect\npaths:\n  cam:\n    sourceRedirect: /local\n",
+			"",
+		},
+		{
+			"resolved path still requires redirect target",
+			"pathDefaults:\n  source: redirect\npaths:\n  cam:\n",
+			"source redirect must be filled",
+		},
+		{
+			"path supplies pull source",
+			"pathDefaults:\n  sourceOnDemand: true\npaths:\n  cam:\n    source: rtsp://user:@host/stream\n",
+			"",
+		},
+		{
+			"path supplies RTP SDP to a templated source",
+			"pathDefaults:\n  source: udp+rtp://$G1:$G2\n  sourceOnDemand: true\n" +
+				"paths:\n  '~^([^/]+)/([0-9]+)$':\n    rtpSDP: 'v=0'\n",
+			"",
+		},
+	} {
+		t.Run(ca.name, func(t *testing.T) {
+			_, _, err := conf.Load(createTempFile(t, []byte(ca.cfg)), nil, nil)
+			if ca.err == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, ca.err)
+			}
+		})
+	}
+}
+
+func TestPathDefaultsRPICameraAliasPrecedence(t *testing.T) {
+	tmpf := createTempFile(t, []byte("pathDefaults:\n"+
+		"  rpiCameraProfile: high\n"+
+		"  rpiCameraHardwareH264Profile: unsupported\n"+
+		"  rpiCameraLevel: '4.2'\n"+
+		"  rpiCameraHardwareH264Level: '5.0'\n"+
+		"paths:\n"+
+		"  cam:\n"+
+		"    source: rpiCamera\n"))
+
+	cfg, _, err := conf.Load(tmpf, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, "unsupported", *cfg.PathDefaults.RPICameraHardwareH264Profile)
+	require.Equal(t, "5.0", *cfg.PathDefaults.RPICameraHardwareH264Level)
+	require.Equal(t, "high", *cfg.Paths["cam"].RPICameraHardwareH264Profile)
+	require.Equal(t, "4.2", *cfg.Paths["cam"].RPICameraHardwareH264Level)
+}
+
 func TestDeprecatedAvailabilityHooks(t *testing.T) {
 	tmpf := createTempFile(t, []byte("paths:\n"+
 		"  mypath:\n"+
@@ -1106,10 +1629,10 @@ func TestDeprecatedAvailabilityHooks(t *testing.T) {
 		"    runOnReadyRestart: yes\n"+
 		"    runOnNotReady: command2\n"))
 
-	conf, _, err := Load(tmpf, nil, nil)
+	cfg, _, err := conf.Load(tmpf, nil, nil)
 	require.NoError(t, err)
 
-	pa := conf.Paths["mypath"]
+	pa := cfg.Paths["mypath"]
 	require.Equal(t, "command1", pa.RunOnAvailable)
 	require.Equal(t, true, pa.RunOnAvailableRestart)
 	require.Equal(t, "command2", pa.RunOnUnavailable)
@@ -1126,19 +1649,19 @@ func TestAlwaysAvailableFileErrorMagicBytes(t *testing.T) {
 		"    alwaysAvailable: yes\n"+
 		"    alwaysAvailableFile: "+tmpf+"\n"))
 
-	_, _, err := Load(tmpConf, nil, nil)
+	_, _, err := conf.Load(tmpConf, nil, nil)
 	require.EqualError(t, err, "invalid 'alwaysAvailableFile': file is not MP4, magic bytes are [69 70 71 72]")
 }
 
 func TestDefaultConfFile(t *testing.T) {
 	func() {
-		conf1, confPath1, err := Load("../../mediamtx.yml", nil, nil)
+		conf1, confPath1, err := conf.Load("../../mediamtx.yml", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, "../../mediamtx.yml", confPath1)
-		conf1.Paths = make(map[string]*Path)
+		conf1.Paths = make(map[string]*conf.Path)
 		conf1.OptionalPaths = nil
 
-		conf2, confPath2, err := Load("", nil, nil)
+		conf2, confPath2, err := conf.Load("", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, "", confPath2)
 
@@ -1146,13 +1669,13 @@ func TestDefaultConfFile(t *testing.T) {
 	}()
 
 	func() {
-		conf1, confPath1, err := Load("../../mediamtx.yml", nil, nil)
+		conf1, confPath1, err := conf.Load("../../mediamtx.yml", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, "../../mediamtx.yml", confPath1)
 
 		tmpf := createTempFile(t, []byte("paths:\n  all_others:"))
 
-		conf2, confPath2, err := Load(tmpf, nil, nil)
+		conf2, confPath2, err := conf.Load(tmpf, nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, tmpf, confPath2)
 
@@ -1161,45 +1684,39 @@ func TestDefaultConfFile(t *testing.T) {
 }
 
 func TestClone(t *testing.T) {
-	conf1, _, err := Load("", nil, nil)
+	conf1, _, err := conf.Load("", nil, nil)
 	require.NoError(t, err)
 
 	conf2 := conf1.Clone()
 	require.Equal(t, conf1, conf2)
 }
 
-func TestDefaultAuthInternalUsersIsNormalized(t *testing.T) {
-	conf, _, err := Load("", nil, nil)
-	require.NoError(t, err)
-	require.Equal(t, defaultAuthInternalUsers, conf.AuthInternalUsers)
-}
-
 func TestConfDefaultsAreNotShared(t *testing.T) {
-	conf1, _, err := Load("", nil, nil)
+	conf1, _, err := conf.Load("", nil, nil)
 	require.NoError(t, err)
 
-	conf2, _, err := Load("", nil, nil)
+	conf2, _, err := conf.Load("", nil, nil)
 	require.NoError(t, err)
 
 	conf1.AuthInternalUsers[0].User = "modified"
 	conf1.AuthInternalUsers[0].Permissions[0].Path = "modified"
 
-	require.Equal(t, Credential("any"), conf2.AuthInternalUsers[0].User)
+	require.Equal(t, conf.HashableCredential("any"), conf2.AuthInternalUsers[0].User)
 	require.Equal(t, "", conf2.AuthInternalUsers[0].Permissions[0].Path)
-	require.Equal(t, Credential("any"), defaultAuthInternalUsers[0].User)
-	require.Equal(t, "", defaultAuthInternalUsers[0].Permissions[0].Path)
+	require.Equal(t, conf.HashableCredential("any"), defaultAuthInternalUsers()[0].User)
+	require.Equal(t, "", defaultAuthInternalUsers()[0].Permissions[0].Path)
 }
 
 func TestConfAddDeprecatedWebRTCICEServersTwice(t *testing.T) {
-	c1, _, err := Load(createTempFile(t, []byte("paths:\n  test:\n")), nil, nil)
+	c1, _, err := conf.Load(createTempFile(t, []byte("paths:\n  test:\n")), nil, nil)
 	require.NoError(t, err)
 
-	var patch OptionalGlobal
+	var patch conf.OptionalGlobal
 	require.NoError(t, json.Unmarshal([]byte(`{"webrtcICEServers":["stun:stun.example.com:3478"]}`), &patch))
 
 	c2 := c1.Clone()
 	require.NoError(t, c2.PatchGlobal(&patch))
-	require.Equal(t, []WebRTCICEServer{{URL: "stun:stun.example.com:3478"}}, c2.WebRTCICEServers2Computed)
+	require.Equal(t, []conf.WebRTCICEServer{{URL: "stun:stun.example.com:3478"}}, c2.WebRTCICEServers2Computed)
 
 	c3 := c2.Clone()
 	require.NoError(t, c3.PatchGlobal(&patch))
@@ -1207,16 +1724,18 @@ func TestConfAddDeprecatedWebRTCICEServersTwice(t *testing.T) {
 }
 
 func TestConfAddDeprecatedCredentialsTwice(t *testing.T) {
-	c1, _, err := Load(createTempFile(t, []byte("paths:\n  test:\n")), nil, nil)
+	c1, _, err := conf.Load(createTempFile(t, []byte("paths:\n  test:\n")), nil, nil)
 	require.NoError(t, err)
 
-	var patch OptionalPath
+	var patch conf.OptionalPath
 	require.NoError(t, json.Unmarshal([]byte(`{"publishUser":"publisher","publishPass":"secret"}`), &patch))
 
 	c2 := c1.Clone()
 	require.NoError(t, c2.PatchPath("test", &patch))
-	require.Len(t, c2.AuthInternalUsersComputed, 3)
-	require.Equal(t, Credential("publisher"), c2.AuthInternalUsersComputed[1].User)
+	require.False(t, c1.HasDeprecatedCredentials)
+	require.True(t, c2.HasDeprecatedCredentials)
+	require.Equal(t, new(conf.HashableCredential("publisher")), c2.Paths["test"].PublishUser)
+	require.Equal(t, new(conf.HashableCredential("secret")), c2.Paths["test"].PublishPass)
 
 	c3 := c2.Clone()
 	require.NoError(t, c3.PatchPath("test", &patch))

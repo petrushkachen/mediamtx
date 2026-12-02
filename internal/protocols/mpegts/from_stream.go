@@ -8,7 +8,6 @@ import (
 
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
-	"github.com/bluenviron/mediacommon/v2/pkg/codecs/ac3"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
@@ -46,6 +45,7 @@ func FromStream(
 		track *mcmpegts.Track,
 		onData stream.OnDataFunc,
 	) {
+		track.Language = languageToMPEGTS(media.Language)
 		tracks = append(tracks, track)
 		r.OnData(media, forma, onData)
 	}
@@ -375,18 +375,15 @@ func FromStream(
 							return nil
 						}
 
-						for i, frame := range u.Payload.(unit.PayloadAC3) {
-							framePTS := u.PTS + int64(i)*ac3.SamplesPerFrame
-
-							sconn.SetWriteDeadline(time.Now().Add(writeTimeout))
-							err := (*w).WriteAC3(
-								track,
-								multiplyAndDivide(framePTS, 90000, int64(clockRate)),
-								frame)
-							if err != nil {
-								return err
-							}
+						sconn.SetWriteDeadline(time.Now().Add(writeTimeout))
+						err := (*w).WriteAC32(
+							track,
+							multiplyAndDivide(u.PTS, 90000, int64(clockRate)),
+							u.Payload.(unit.PayloadAC3))
+						if err != nil {
+							return err
 						}
+
 						return bw.Flush()
 					})
 			}

@@ -1,6 +1,7 @@
 package moq_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
@@ -19,7 +20,9 @@ func TestToStream(t *testing.T) {
 			{Codec: "vp09.00.10.08"},
 			{Codec: "vp8"},
 			{Codec: "hev1.1.6.L93.B0"},
+			{Codec: "hvc1.1.6.L93.B0"},
 			{Codec: "avc3.640028"},
+			{Codec: "avc1.640028"},
 			{Codec: "opus"},
 			{Codec: "mp4a.40.2", Samplerate: 44100, Channels: 2},
 			{Codec: "mp4a.40.2", Samplerate: 48000, Channels: 8},
@@ -46,6 +49,14 @@ func TestToStream(t *testing.T) {
 		{
 			Type:    description.MediaTypeVideo,
 			Formats: []format.Format{&format.H265{PayloadTyp: 96}},
+		},
+		{
+			Type:    description.MediaTypeVideo,
+			Formats: []format.Format{&format.H265{PayloadTyp: 96}},
+		},
+		{
+			Type:    description.MediaTypeVideo,
+			Formats: []format.Format{&format.H264{PayloadTyp: 96, PacketizationMode: 1}},
 		},
 		{
 			Type:    description.MediaTypeVideo,
@@ -99,11 +110,39 @@ func TestToStream(t *testing.T) {
 		},
 	}, medias)
 
-	cat, _, err = moq.FromStream(&description.Session{Medias: medias[7:8]})
+	cat, _, err = moq.FromStream(&description.Session{Medias: medias[9:10]})
 	require.NoError(t, err)
 	require.Equal(t, 8, cat.Tracks[0].Channels)
 
 	medias, _, err = moq.ToStream(cat, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint8(7), medias[0].Formats[0].(*format.MPEG4Audio).Config.ChannelConfig)
+}
+
+func TestToStreamRejectsInvalidAACSampleRate(t *testing.T) {
+	for _, rate := range []int{-1, 0, 1 << 24} {
+		cat := &catalog.Catalog{
+			Tracks: []catalog.Track{{Codec: "mp4a.40.2", Samplerate: rate, Channels: 2}},
+		}
+		medias, writeFuncs, err := moq.ToStream(cat, nil)
+		require.ErrorContains(t, err, "invalid AAC sample rate")
+		require.Nil(t, medias)
+		require.Nil(t, writeFuncs)
+	}
+}
+
+func TestToStreamRejectsOutOfRangeChannelCount(t *testing.T) {
+	for _, ca := range []struct {
+		name  string
+		track catalog.Track
+	}{
+		{"opus negative", catalog.Track{Codec: "opus", Channels: -1}},
+		{"aac negative", catalog.Track{Codec: "mp4a.40.2", Samplerate: 48000, Channels: -1}},
+		{"aac overflow", catalog.Track{Codec: "mp4a.40.2", Samplerate: 48000, Channels: math.MaxUint8 + 1}},
+	} {
+		t.Run(ca.name, func(t *testing.T) {
+			_, _, err := moq.ToStream(&catalog.Catalog{Tracks: []catalog.Track{ca.track}}, nil)
+			require.ErrorContains(t, err, "channel count")
+		})
+	}
 }
